@@ -1566,7 +1566,10 @@ inline FnSpec *TypeCheck::GetOrCreateSpec(MatchInfo &mi, vector<Val> &argvals, N
             else ra.gselems = r->gselems;
             ra.gsvia = ra.gselems.empty();
         }
-        ra.slotread = (gsroot || gspointee) && ar.AllSlotRead();
+        // A callee may return a subview of a slice argument. Keep its
+        // slot-read proof even when the root is not known to reach a
+        // grow-shrink array, so the returned slice keeps it at the call.
+        ra.slotread = (gsroot || gspointee || pt->kind == TY_SLICE) && ar.AllSlotRead();
         // A reference to a slice names the slot holding it: the class is a
         // byte view where a slice variable it names holds one.
         ra.byteview = argvals[i].byteview ||
@@ -2801,9 +2804,17 @@ inline void TypeCheck::CheckExport(SFunction *sf) {
     // The symbol is emitted as written, so a C host can ask for a name; a
     // keyword is refused here rather than left to a C compiler's error.
     if (IsCKeyword(sf->cname)) fail("C symbol cannot be a C keyword");
-    for (auto other : ast.functions)
+    for (auto other : ast.functions) {
         if (other != sf && other->isexport && other->cname == sf->cname)
             fail(cat("C symbol ", sf->cname, " is exported more than once"));
+        // The wrapper runs the export on the stacks of whatever Goose code is
+        // running, whose tops that code may still hold in locals; only a C
+        // host may call it, between its calls into Goose (§7.11).
+        if (other->isextern && other->dylib.empty() && other->cname == sf->cname)
+            Error(other->line, cat("extern fn ", other->name, " is the C symbol of export fn ",
+                                   sf->name, ": call ", sf->name,
+                                   " directly; only a C host may call an export (§7.11)"));
+    }
     for (auto &p : sf->params) {
         if (!p.type) fail(cat("parameter ", p.name, " needs a type"));
         if (p.defaultval) fail(cat("parameter ", p.name, " cannot have a default"));

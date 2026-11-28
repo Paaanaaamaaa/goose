@@ -104,9 +104,12 @@ run has TinyCC compile the C on such a thread as well (`CompileJit` in
 `jit.h`), since TinyCC's parser recurses as deep as the C nests, and starts
 the program back on the main thread (`RunJit`), because macOS only lets a
 window be created on the main thread. On Windows and macOS the link also
-reserves 64 MB for the main thread's stack (`CMakeLists.txt`). On Linux the
-main thread has the stack limit the process started with (`ulimit -s`),
-which nothing in the executable sets.
+reserves 64 MB for the main thread's stack (`CMakeLists.txt`). On Linux
+nothing in the link sets it. An executable—goose, or a program `goose build`
+writes—raises the soft RLIMIT_STACK to that same 64 MB at process start
+(`gs_raise_main_stack`), when the hard limit allows it and the limit is not
+already higher, and the runtime reads the overflow guard's stack bounds after
+that. A C host using a `--shared` library does not raise its limit.
 
 **Verbs** (`Main` in `main.cpp`):
 
@@ -3666,15 +3669,16 @@ element that is itself a self-relative reference), and a `resize` fill
 value, literal or not, which is built once and copied into every slot
 added. Varint-width relative references are construction-only.
 
-`NoRelRefTempRead` closes the other way out of a root. A value that is not
-storage and is materialized in a temporary (`TempContents`: a popped
-element, or a control construct's value, which copies its branch's value)
-may be a copy. Unless such a value is `BuiltWhereReceived`, a field or
-element holding self-relative references may not be read out of it
-(`Dot::Check`, `CheckLValue`). Nor may the value be sliced (except as the
-view `==` compares), iterated, bound by a `match` reference binder or
-rendered by `print`/`str`/`format` (`CheckPrintable`). The check is made
-where a path leaves the value itself, so a scalar field of a popped
+`NoRelRefTempRead` checks reads of self-relative links from temporaries.
+A popped element or a control construct's result can hold a copy. Reading
+a link there would measure its offset from the copy's address. The check
+applies to field and element reads (`Dot::Check`, `CheckLValue`), slicing,
+iteration, `match` reference binders, and rendering (`CheckPrintable`).
+It also applies to both operands of `==` and `!=`, including the implicit
+whole slice used to compare different array kinds. A comparison can view
+an array literal built in place. It can also read the first result of
+`from_bytes`, whose links were verified within the decoded array. Copy
+destinations still go through `NoRelRefCopy`. A scalar field of a popped
 element reads as usual.
 
 A value is never relative (`FitsAt` refuses a relative value anywhere but
@@ -6624,6 +6628,23 @@ workers running, which the process ends. Where programs share a runtime
 object, `gs_rt_start` refuses to start one while another's regions are
 live, rather than forget them.
 
+**Entering through an export.** An export's wrapper calls its function at
+`gs_sp` 0, which reads the tops of the thread's stacks from memory. Goose
+code that is running may still hold those tops in locals (§6.10), so the
+export is only entered while no Goose code runs on the thread. A per-thread
+`gs_entry_state` says where the thread stands: 0 on a thread other than the
+one the program started on (and before `goose_init`, or after
+`goose_exit`), 1 there while no Goose code runs, and 2 while it does.
+`gs_program_init` sets 2 before the globals' initializers run, `goose_init`
+sets 1 once `main` returns, `goose_exit` sets 0, and a worker's thunk sets 2
+on its own thread. The wrapper requires 1, holds 2 around the call, and
+otherwise reports why through `gs_export_refused`, which is all an export
+call costs beyond the call itself. Where the program uses no threads,
+`GS_TLS` is empty and the state is one for the process, so a call from
+another thread is not told apart. An `extern fn` that names an export's own
+C symbol, which would make the same call from Goose code, is refused by the
+checker (`CheckExport`).
+
 **Native stacks.** Recursion consumes only the native call stack (spec
 §7.8), whose size is set when its thread starts. A worker reserves
 `GS_THREAD_STACK` (8 MB) where the system's default is less, as on macOS
@@ -6644,6 +6665,9 @@ with a worker's data stacks. A fault from 64 KB below the thread's stack up
 to its top counts as that stack overflowing. The bounds of the stack are
 read as the thread starts (`pthread_getattr_np` on Linux,
 `pthread_get_stackaddr_np` and `pthread_get_stacksize_np` on macOS).
+For an executable, Linux's main-thread soft limit has already been raised
+to 64 MB, so those bounds are that limit rather than the 8 MB a process often
+starts with. A C host using a `--shared` library keeps its original limit.
 Elsewhere there is no way to read them, and the overflow is not reported.
 For a fault of neither kind, the runtime reinstates the handler it replaced
 and lets the fault recur under that handler, which gives the default action

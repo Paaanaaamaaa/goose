@@ -108,7 +108,7 @@ inline TypeCheck::LVal TypeCheck::CheckLValue(Node *n) {
 // result, a string literal, ...) whose value is then addressed. A null
 // root means static data; a temporary has a root of its own (TempRoot).
 // `cmpview`: the path is the slice `==` compares an operand as (§4.5),
-// which ends with the comparison, so it may view any temporary.
+// which ends with the comparison, so it may view a temporary array literal.
 inline TypeCheck::LVal TypeCheck::LValueBase(Node *n, bool cmpview) {
     DestScope ds(*this, Dest {});
     if (Is<Ident>(n) || Is<Dot>(n) || Is<Index>(n)) return CheckLValue(n);
@@ -137,13 +137,19 @@ inline void TypeCheck::NoTemporaryLiteral(Node *n, TypeExpr *t) {
                  "for a slice or reference to view; bind it to a variable first"));
 }
 
+inline void TypeCheck::OptionalDerefError(Node *receiver, Node *at) {
+    if (Is<Dot>(receiver) || Is<Index>(receiver))
+        Error(at, cat("only variables can be narrowed: bind `", ExprStr(receiver),
+                      "` to a local with `.=` and test the local before use"));
+    Error(at, "optional value must be narrowed (if/guard/assert) before use");
+}
+
 // Crossing a reference in a path (auto-deref, §3.8): the storage owner
 // becomes the reference's root, writability its provenance, and the rest of
 // the path lies in its pointee (Prov::reached).
 inline void TypeCheck::DerefLValue(LVal &lv, Node *at) {
     if (lv.type->kind != TY_REF) return;
-    if (lv.type->ref->optional)
-        Error(at, "optional value must be narrowed (if/guard/assert) before use");
+    if (lv.type->ref->optional) OptionalDerefError(at, at);
     // Reading a reference variable requires it to have a value.
     if (lv.var) {
         RequireAssigned(lv.var, at);
@@ -1921,6 +1927,9 @@ inline Val TypeCheck::CheckBinaryResult(Binary *b, Val &lv, Val &rv) {
             if (!TopConstEq(lt, rt))
                 Error(b, cat("== requires operands of the same type, got ",
                              TypeStr(lt), " and ", TypeStr(rt)));
+            // Structural equality reads self-relative fields to compare their targets (§4.5).
+            NoRelRefTempRead(b->left, lv);
+            NoRelRefTempRead(b->right, rv);
             return v;
         }
     }
