@@ -203,6 +203,31 @@ inline string Binary::CgX(CodeGen &cg) {
             return cat("(", addr, op == T_EQ ? " == NULL)" : " != NULL)");
         }
     }
+    auto rt = cg.OperandT(right->exprtype);
+    if ((op == T_EQ || op == T_NEQ) &&
+        ((lt->kind == TY_ENUM && rt->kind == TY_VARIANT) ||
+         (lt->kind == TY_VARIANT && rt->kind == TY_ENUM))) {
+        auto et = lt->kind == TY_ENUM ? lt : rt;
+        auto operand = [&](Node *n, TypeExpr *from, bool first) {
+            if (from->kind == TY_ENUM)
+                return first ? cg.GenOperandVal(n, cg.HasStmts(right)) : cg.GenVal(n);
+            auto build = [&](const Dst &d) { cg.GenAny(n, d); };
+            if (cg.IsBytesT(et)) {
+                string stk;
+                auto base = cg.BytesTemp(stk);
+                cg.GenAdtAdapted(from, et, Dst { DK_STACK, stk, et }, n->line, build);
+                return base;
+            }
+            auto value = cg.T();
+            cg.FixedLocal(et, value);
+            cg.GenAdtAdapted(from, et, Dst { DK_LVALUE, value, et }, n->line, build);
+            return value;
+        };
+        auto l = operand(left, lt, true);
+        auto r = operand(right, rt, false);
+        auto eq = cg.GenEquality(et, l, r);
+        return op == T_EQ ? eq : cat("(uint8_t)(!", eq, ")");
+    }
     // Resizable operands compare as element ranges through their views.
     if ((op == T_EQ || op == T_NEQ) && cg.IsResz(cg.OperandT(left->exprtype))) {
         if (left->exprtype->kind != right->exprtype->kind ||
@@ -567,7 +592,7 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             first = false;
             cg.ind++;
             cg.PushSc(CodeGen::SC_PLAIN);
-            cg.GenAny(arm.body, d);
+            cg.GenAt(arm.body, d);
             cg.PopSc();
             cg.ind--;
         }
@@ -646,7 +671,7 @@ inline void MatchExpr::CgAny(CodeGen &cg, const Dst &d) {
             }
             cg.vnames[arm.binder] = bn;
         }
-        cg.GenAny(arm.body, d);
+        cg.GenAt(arm.body, d);
         cg.PopSc();
         cg.ind--;
         cg.L("} break;");
@@ -717,6 +742,40 @@ inline void InlineBlock::CgAny(CodeGen &cg, const Dst &d) {
         else cg.EmitValStore(d.s, want, x);
         return;
     }
+    // A named variable array holding self-relative references, which an
+    // element run cannot take as a copy, is built in place in the value
+    // form, and its length prefix slid out after (EnsureEr for a call).
+    if (d.k == DK_STACK && !d.lenlv.empty() && rt && rt->kind == TY_ARRAY &&
+        rt->arr->akind == A_VAR) {
+        auto vd = cg.NamedResult(body, sf, 1, 0);
+        if (vd && vd->type && !cg.IsResz(vd->type) && cg.HasSelfRelRef(vd->type)) {
+            auto base = cg.T();
+            cg.L("uint8_t *", base, " = ", cg.Top(d.s), ";");
+            EmitBody(cg, Dst { DK_STACK, d.s, rt });
+            cg.EmitSlidePrefix(base, cg.LenStore(rt->arr), d.s, d.lenlv);
+            return;
+        }
+    }
+    // A return builds its value at d before the body's defer bodies run
+    // (§6.6), and they may read what d names. Unless d is fresh, it gets the
+    // value once the body is done, as from a call that is not inlined (§7.3).
+    if (d.k == DK_LVALUE && !d.fresh && !d.pool) {
+        auto defers = false;
+        function<void(Node *)> walk = [&](Node *n) {
+            if (!n || defers || Is<FnDecl>(n)) return;
+            defers = Is<Defer>(n) != nullptr;
+            RunChildren(n, walk);
+        };
+        walk(body);
+        if (defers) {
+            auto t = d.t ? d.t : exprtype;
+            auto tmp = cg.T();
+            cg.FixedLocal(t, tmp);
+            EmitBody(cg, cg.FreshLv(tmp, t));
+            cg.L(d.s, " = ", tmp, ";");
+            return;
+        }
+    }
     EmitBody(cg, d);
 }
 
@@ -757,7 +816,23 @@ inline void InlineBlock::EmitBody(CodeGen &cg, const Dst &d) {
     cg.termjump = false;
 }
 
+// Whether a call of user code never resumes its caller (FnRecord::mayreturn):
+// its callee, or every case of a dispatch, aborts, loops forever or returns
+// from a function around the caller.
+inline bool CodeGen::NeverReturns(Call *c) {
+    if (c->builtin >= 0 || c->fvbody) return false;
+    auto never = [](const FnSpec *s) { return s && !s->record.mayreturn; };
+    if (!c->dispatch.empty()) return all_of(c->dispatch.begin(), c->dispatch.end(), never);
+    return never(c->spec);
+}
+
 inline void Call::CgAny(CodeGen &cg, const Dst &d) {
+    // A call that does not return fits any destination, whatever result type
+    // it declares (§7.3): its value never exists, so nothing is stored.
+    if (d.k != DK_DISCARD && cg.NeverReturns(this)) {
+        cg.EmitCall(this, Dst {});
+        return;
+    }
     // A result bound for a stack slot (a branch's value, say) is constructed
     // there as anywhere else, which is what copies in a resizable result
     // built behind a header of its own, or a returned reference's pointee.
@@ -952,18 +1027,28 @@ inline void Assign::CgStmt(CodeGen &cg) {
     }
     if (cg.IsResz(t)) {
         // Whole-resizable assignment: clear (top back to the value start),
-        // then construct the new contents in place (§4.4).
+        // then construct the new contents in place (§4.4). An exit taken
+        // while they are built leaves the array empty (Abandoning).
         if (cg.IsFrameObj(t) && lv.val) {
             assert(!lv.stk.empty());
-            cg.L(cg.TopW(lv.stk), " = ", cg.FoTailHdr(t, lv.s), ".base;");
+            auto th = cg.FoTailHdr(t, lv.s);
+            cg.L(cg.TopW(lv.stk), " = ", th, ".base;");
+            CodeGen::Abandoning ab(cg, { lv.stk, cat(th, ".base"), cat(th, ".len") });
             cg.GenConstruct(rhs, lv.stk, lv.t, lv.s);
             return;
         }
         assert(!lv.val && !lv.stk.empty() && !lv.lenlv.empty());
         cg.L(cg.TopW(lv.stk), " = ", lv.s, ";");
-        // A frame object's type here is the tail of a value that is not one.
-        if (cg.IsFrameObj(t)) cg.GenFoAsBytes(rhs, lv.stk, t, lv.lenlv);
-        else cg.GenConstruct(rhs, lv.stk, lv.t, lv.lenlv);
+        // A frame object's type here is the tail of a value that is not one,
+        // whose fixed fields lie in front of the tail's elements.
+        if (cg.IsFrameObj(t)) {
+            CodeGen::Abandoning ab(cg, { lv.stk, cat("(", lv.s, ") + ", cg.FoBytesPrefix(t)),
+                                         lv.lenlv });
+            cg.GenFoAsBytes(rhs, lv.stk, t, lv.lenlv);
+        } else {
+            CodeGen::Abandoning ab(cg, { lv.stk, lv.s, lv.lenlv });
+            cg.GenConstruct(rhs, lv.stk, lv.t, lv.lenlv);
+        }
         return;
     }
     if (!lv.val) {
